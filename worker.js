@@ -13,8 +13,16 @@ const cookie=(req,n)=>(req.headers.get('Cookie')||'').split(';').map(s=>s.trim()
 const setCookie=(n,v,age)=>n+'='+v+'; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age='+age;
 const reply=(data,status=200,cookies=[])=>{const h=new Headers({'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store, private','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','X-Frame-Options':'DENY'});for(const c of cookies)h.append('Set-Cookie',c);return new Response(JSON.stringify(data),{status,headers:h})};
 const fail=(message,status=400)=>reply({error:message},status);
-async function staffRole(req,e){if(!distinct(e))return null;const token=cookie(req,'feup_staff');const [role,exp,nonce,sig,...extra]=token.split('.');if(!['admin','developer'].includes(role)||!secretOk(e,role)||extra.length||!(/^\d{10}$/.test(exp||''))||!(/^[a-f0-9]{64}$/.test(nonce||''))||!(/^[a-f0-9]{64}$/.test(sig||''))||Number(exp)<Date.now()/1000)return null;return equal(sig,await sign(e,role,'staff-v2:'+role+'.'+exp+'.'+nonce))?role:null}
-async function issueStaff(e,role){const val=role+'.'+Math.floor(Date.now()/1000+43200)+'.'+random();return setCookie('feup_staff',val+'.'+await sign(e,role,'staff-v2:'+val),43200)}
+const STAFF_AGE=43200, DEVICE_AGE=34560000;
+const identityFields=['surname','name','patronymic','group'];
+function identity(b){const vals=identityFields.map(k=>typeof b[k]==='string'?b[k].normalize('NFKC').trim().replace(/\s+/g,' ').replace(/[’ʼ‘]/g,"'").toLocaleLowerCase('uk-UA'):'');return vals.every((v,i)=>v.length>0&&v.length<=(i===3?50:100))?JSON.stringify(vals):null}
+const validHex=s=>/^[a-f0-9]{64}$/.test(s||'');
+const validRole=(e,r)=>['admin','developer'].includes(r)&&secretOk(e,r)&&distinct(e);
+const validExp=s=>/^\d{10}$/.test(s||'')&&Number(s)>Math.floor(Date.now()/1000);
+async function device(req,e){const [r,exp,nonce,person,sig,...extra]=cookie(req,'feup_device').split('.');if(extra.length||!validRole(e,r)||!validExp(exp)||![nonce,person,sig].every(validHex))return null;const value=[r,exp,nonce,person].join('.');return equal(sig,await sign(e,r,'device-v1:'+value))?{role:r,nonce,person}:null}
+async function staffRole(req,e,d){if(!d)return null;const [r,exp,nonce,sig,...extra]=cookie(req,'feup_staff').split('.');if(extra.length||r!==d.role||nonce!==d.nonce||!validExp(exp)||!validHex(sig))return null;return equal(sig,await sign(e,r,'staff-v3:'+r+'.'+exp+'.'+nonce))?r:null}
+async function issueDevice(e,r,person,nonce=random()){const val=[r,Math.floor(Date.now()/1000)+DEVICE_AGE,nonce,person].join('.');return {nonce,cookie:setCookie('feup_device',val+'.'+await sign(e,r,'device-v1:'+val),DEVICE_AGE)}}
+async function issueStaff(e,r,nonce){const val=r+'.'+(Math.floor(Date.now()/1000)+STAFF_AGE)+'.'+nonce;return setCookie('feup_staff',val+'.'+await sign(e,r,'staff-v3:'+val),STAFF_AGE)}
 const schema=[
 'CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK(id=1), phase TEXT NOT NULL, deadline TEXT NOT NULL)',
 "INSERT OR IGNORE INTO settings (id,phase,deadline) VALUES (1,'preview','2026-12-17T21:59:00Z')",
@@ -35,13 +43,15 @@ async function student(req,db){const t=cookie(req,'feup_student');if(!/^[a-f0-9]
 const publicApp=r=>r?{id:r.id,...JSON.parse(r.payload),created:r.created,test:!!r.test,assignment:r.assignment}:null;
 export default {async fetch(req,env){const url=new URL(req.url),p=url.pathname;if(!p.startsWith('/api/'))return env.ASSETS.fetch(req);
 try{
-const role=await staffRole(req,env),admin=role==='admin',developer=role==='developer',staff=admin||developer;
+const trusted=await device(req,env),role=await staffRole(req,env,trusted),admin=role==='admin',developer=role==='developer',staff=admin||developer;
 if(req.method!=='GET'&&req.method!=='POST')return fail('Метод недоступний.',405);
 if(req.method==='POST'&&req.headers.get('origin')!==url.origin)return fail('Запит з іншого сайту заборонено.',403);
 let b={};if(req.method==='POST'){try{b=await body(req)}catch{return fail('Некоректний або завеликий запит.',400)}}
-if((p==='/api/admin/login'||p==='/api/developer/login')&&req.method==='POST'){const r=p==='/api/admin/login'?'admin':'developer';if(!secretOk(env,r)||!distinct(env))return fail('Цей доступ ще не налаштований або ключі збігаються.',503);const given=clean(b.key,512);if(!equal(await digest(given),await digest(accessKey(env,r))))return fail('Неправильний ключ доступу.',401);return reply({ok:true,role:r},200,[await issueStaff(env,r),setCookie('feup_admin','',0),setCookie('feup_student','',0)])}
+if((p==='/api/admin/login'||p==='/api/developer/login')&&req.method==='POST'){const r=p==='/api/admin/login'?'admin':'developer';if(!validRole(env,r))return fail('Цей доступ ще не налаштований або ключі збігаються.',503);const who=identity(b);if(!who)return fail('Вкажи прізвище, ім’я, по батькові та групу.');const given=clean(b.key,512);if(!equal(await digest(given),await digest(accessKey(env,r))))return fail('Неправильний ключ доступу.',401);const d=await issueDevice(env,r,await sign(env,r,'identity-v1:'+who));return reply({ok:true,role:r},200,[d.cookie,await issueStaff(env,r,d.nonce),setCookie('feup_admin','',0),setCookie('feup_student','',0)])}
+if(p==='/api/staff/resume'&&req.method==='POST'){if(!trusted)return fail('На цьому пристрої службовий доступ не активований.',401);const who=identity(b);if(!who||!equal(trusted.person,await sign(env,trusted.role,'identity-v1:'+who)))return fail('Дані не збігаються з активованим профілем.',401);const d=await issueDevice(env,trusted.role,trusted.person,trusted.nonce);return reply({ok:true,role:trusted.role},200,[d.cookie,await issueStaff(env,trusted.role,d.nonce),setCookie('feup_student','',0)])}
 if(p==='/api/admin/logout'&&req.method==='POST')return reply({ok:true},200,[setCookie('feup_staff','',0),setCookie('feup_admin','',0),setCookie('feup_student','',0)]);
-if(p==='/api/state'&&req.method==='GET'){const base={admin,developer,staff,role,ready:false,phase:'preview'};if(!env.DB)return reply(base);await init(env.DB);const s=await setting(env.DB,developer);return reply({...base,phase:effective(s),ready:distinct(env)&&(developer?secretOk(env,'developer'):secretOk(env))})}
+if(p==='/api/staff/forget-device'&&req.method==='POST')return reply({ok:true},200,[setCookie('feup_device','',0),setCookie('feup_staff','',0),setCookie('feup_admin','',0),setCookie('feup_student','',0)]);
+if(p==='/api/state'&&req.method==='GET'){const base={admin,developer,staff,role,trustedRole:trusted?.role||null,ready:false,phase:'preview'};if(!env.DB)return reply(base);await init(env.DB);const s=await setting(env.DB,developer);return reply({...base,phase:effective(s),ready:distinct(env)&&(developer?secretOk(env,'developer'):secretOk(env))})}
 if(p.startsWith('/api/admin/')&&!staff)return fail('Потрібен адміністративний доступ.',401);
 if(!env.DB||!distinct(env)||!(developer?secretOk(env,'developer'):secretOk(env)))return fail('Серверне збереження ще не налаштоване.',503);
 const db=env.DB;await init(db);const s=await setting(db,developer),phase=effective(s),test=developer;
