@@ -47,6 +47,25 @@ const trusted=await device(req,env),role=await staffRole(req,env,trusted),admin=
 if(req.method!=='GET'&&req.method!=='POST')return fail('Метод недоступний.',405);
 if(req.method==='POST'&&req.headers.get('origin')!==url.origin)return fail('Запит з іншого сайту заборонено.',403);
 let b={};if(req.method==='POST'){try{b=await body(req)}catch{return fail('Некоректний або завеликий запит.',400)}}
+if(p==='/api/login'&&req.method==='POST'){
+const who=identity(b);if(!who)return fail('Вкажи прізвище, ім’я, по батькові та групу.');
+if(b.key!==undefined&&(typeof b.key!=='string'||b.key.length>512))return fail('Некоректний ключ доступу.');
+const given=typeof b.key==='string'?b.key.trim():'';
+if(given){
+if(!distinct(env))return fail('Службові ключі налаштовані некоректно.',503);
+const hash=await digest(given);
+const matches=[];for(const r of ['admin','developer'])if(validRole(env,r)&&equal(hash,await digest(accessKey(env,r))))matches.push(r);
+if(matches.length!==1)return fail('Неправильний ключ доступу. Для входу учасника залиш поле порожнім.',401);
+const r=matches[0],d=await issueDevice(env,r,await sign(env,r,'identity-v1:'+who));
+return reply({ok:true,role:r},200,[d.cookie,await issueStaff(env,r,d.nonce),setCookie('feup_admin','',0),setCookie('feup_student','',0)]);
+}
+if(trusted){
+if(!equal(trusted.person,await sign(env,trusted.role,'identity-v1:'+who)))return fail('Дані не збігаються з активованим службовим профілем. Для іншого учасника скористайся «Забути пристрій».',401);
+const d=await issueDevice(env,trusted.role,trusted.person,trusted.nonce);
+return reply({ok:true,role:trusted.role},200,[d.cookie,await issueStaff(env,trusted.role,d.nonce),setCookie('feup_student','',0)]);
+}
+return reply({ok:true,role:'participant'},200,[setCookie('feup_staff','',0),setCookie('feup_admin','',0),setCookie('feup_student','',0)]);
+}
 if((p==='/api/admin/login'||p==='/api/developer/login')&&req.method==='POST'){const r=p==='/api/admin/login'?'admin':'developer';if(!validRole(env,r))return fail('Цей доступ ще не налаштований або ключі збігаються.',503);const who=identity(b);if(!who)return fail('Вкажи прізвище, ім’я, по батькові та групу.');const given=clean(b.key,512);if(!equal(await digest(given),await digest(accessKey(env,r))))return fail('Неправильний ключ доступу.',401);const d=await issueDevice(env,r,await sign(env,r,'identity-v1:'+who));return reply({ok:true,role:r},200,[d.cookie,await issueStaff(env,r,d.nonce),setCookie('feup_admin','',0),setCookie('feup_student','',0)])}
 if(p==='/api/staff/resume'&&req.method==='POST'){if(!trusted)return fail('На цьому пристрої службовий доступ не активований.',401);const who=identity(b);if(!who||!equal(trusted.person,await sign(env,trusted.role,'identity-v1:'+who)))return fail('Дані не збігаються з активованим профілем.',401);const d=await issueDevice(env,trusted.role,trusted.person,trusted.nonce);return reply({ok:true,role:trusted.role},200,[d.cookie,await issueStaff(env,trusted.role,d.nonce),setCookie('feup_student','',0)])}
 if(p==='/api/admin/logout'&&req.method==='POST')return reply({ok:true},200,[setCookie('feup_staff','',0),setCookie('feup_admin','',0),setCookie('feup_student','',0)]);
