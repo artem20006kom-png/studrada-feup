@@ -38,7 +38,7 @@ const schema=[
 async function init(db){await db.batch(schema.map(s=>db.prepare(s)))}
 const readTrainingAccess=async(db,scope)=>Boolean((await db.prepare('SELECT is_open FROM training_access WHERE scope=?').bind(scope).first())?.is_open);
 const setting=async(db,dev=false)=>await db.prepare('SELECT phase FROM '+(dev?'developer_settings':'settings')+' WHERE id=1').first();
-function effective(s){return s.phase}
+function effective(s){return 'closed'}
 async function body(req){if(!req.headers.get('content-type')?.startsWith('application/json'))throw Error('invalid');const rd=req.body?.getReader();if(!rd)throw Error('invalid');let n=0,parts=[];while(true){const {done,value}=await rd.read();if(done)break;n+=value.byteLength;if(n>96000){await rd.cancel();throw Error('size')}parts.push(value)}const buf=new Uint8Array(n);let pos=0;for(const p of parts){buf.set(p,pos);pos+=p.length}const v=JSON.parse(dec.decode(buf));if(!v||typeof v!=='object'||Array.isArray(v))throw Error('invalid');return v}
 const clean=(v,n=2000)=>typeof v==='string'?v.trim().slice(0,n):'';
 const dirs=['deputy','secretary','smm','events','comms','active'];
@@ -94,7 +94,7 @@ if(p.startsWith('/api/admin/')&&!staff)return fail('Потрібен адмін�
  if(requestedScope==='test'&&!developer)return fail('Тестове середовище доступне лише авторизованому розробнику.',403);
 if(!env.DB||!distinct(env)||!(developer?secretOk(env,'developer'):secretOk(env)))return fail('Серверне збереження ще не налаштоване.',503);
 const db=env.DB;await init(db);const s=await setting(db,test),phase=effective(s);
-if(p==='/api/apply'&&req.method==='POST'){if(liveStaff)return fail('Для тесту анкети перейди до тестового середовища розробника.',403);if(phase!=='meeting'&&!staff)return fail('Анкетування закрите.',403);if(!validGroup(b.group))return fail('Навчальна група має формат 402-ЕР: три цифри, дефіс і одна або більше українських чи латинських літер.');const data=application(b);if(!data)return fail('Заповни обов’язкові поля та підтверди умови.',400);const token=random(),id=crypto.randomUUID();await db.prepare('INSERT INTO applications(id,token_hash,payload,created,test) VALUES(?,?,?,?,?)').bind(id,await digest(token),JSON.stringify(data),new Date().toISOString(),test?1:0).run();return reply({ok:true,test},201,[participantSessionCookie(token),...(!test?[participantDeviceCookie(token)]:[])])}
+if(p==='/api/apply'&&req.method==='POST'){if(!test)return fail('Набір завершено. Нові анкети не приймаються.',403);if(!validGroup(b.group))return fail('Навчальна група має формат 402-ЕР: три цифри, дефіс і одна або більше українських чи латинських літер.');const data=application(b);if(!data)return fail('Заповни обов’язкові поля та підтверди умови.',400);const token=random(),id=crypto.randomUUID();await db.prepare('INSERT INTO applications(id,token_hash,payload,created,test) VALUES(?,?,?,?,?)').bind(id,await digest(token),JSON.stringify(data),new Date().toISOString(),test?1:0).run();return reply({ok:true,test},201,[participantSessionCookie(token),...(!test?[participantDeviceCookie(token)]:[])])}
 if(p==='/api/profile/logout'&&req.method==='POST')return reply({ok:true},200,[setCookie('feup_student','',0),...(activeStudent?[participantDeviceCookie(cookie(req,'feup_student'))]:[])]);
 if(p==='/api/responsibilities'&&req.method==='GET'){
  if(admin||developer)return reply({preview:!responsibilityCardsReleased,cards:responsibilityCards,selected:'head'});
@@ -117,7 +117,7 @@ if(p==='/api/admin/training-access'&&req.method==='POST'){
  await db.prepare('INSERT INTO training_access(scope,is_open) VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET is_open=excluded.is_open').bind(scope,b.open?1:0).run();
  return reply({ok:true,open:b.open});
 }
-if(p==='/api/admin/settings'&&req.method==='POST'){if(!['preview','meeting','closed'].includes(b.phase))return fail('Некоректні налаштування.');await db.prepare('UPDATE '+(test?'developer_settings':'settings')+' SET phase=? WHERE id=1').bind(b.phase).run();return reply({ok:true})}
+if(p==='/api/admin/settings'&&req.method==='POST')return fail('Керування старим режимом анкетування припинено.',410);
 if(p==='/api/admin/assign'&&req.method==='POST'){
  const ass=clean(b.assignment,40),id=clean(b.id,40),note=clean(b.note);if(ass&&!['undecided',...dirs].includes(ass))return fail('Невідомий напрям.');
  const row=await db.prepare('SELECT id,assignment FROM applications WHERE id=? AND test=?').bind(id,test?1:0).first();if(!row)return fail('Анкету не знайдено.',404);
