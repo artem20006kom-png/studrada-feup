@@ -114,7 +114,7 @@ if(p==='/api/admin/assign'&&req.method==='POST'){
  if(newGrant){
   if(existing)return fail('Заступник уже призначений. Спочатку відклич його повноваження.',409);
   const result=await db.batch([
-   db.prepare('INSERT INTO deputy_access(id,application_id) VALUES(1,?) ON CONFLICT(id) DO NOTHING').bind(id),
+   db.prepare('INSERT INTO deputy_access(id,application_id) SELECT 1,id FROM applications WHERE id=? AND test=0 ON CONFLICT(id) DO NOTHING').bind(id),
    db.prepare("UPDATE applications SET assignment='deputy',note=? WHERE id=? AND test=0 AND EXISTS (SELECT 1 FROM deputy_access WHERE id=1 AND application_id=?)").bind(note,id,id)
   ]);if(result[1].meta.changes!==1)return fail('Заступник уже призначений. Онови список кандидатів.',409);
   return reply({ok:true,deputyAccess:true})
@@ -124,7 +124,17 @@ if(p==='/api/admin/assign'&&req.method==='POST'){
  return reply({ok:true,deputyAccess:isAppointed})
 }
 if(p==='/api/admin/review'&&req.method==='POST'){await db.prepare('UPDATE feedback SET reviewed=? WHERE id=? AND test=?').bind(b.reviewed?1:0,clean(b.id,40),test?1:0).run();return reply({ok:true})}
-if(p==='/api/admin/delete-application'&&req.method==='POST'){if(!test)return fail('Видалення тестових анкет доступне лише в тестовому середовищі розробника.',403);const id=clean(b.id,40);if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)||b.confirm!==true)return fail('Підтвердь видалення конкретної анкети.',400);const result=await db.prepare('DELETE FROM applications WHERE id=? AND test=1').bind(id).run();if(result.meta.changes!==1)return fail('Тестову анкету не знайдено.',404);return reply({ok:true})}
+if(p==='/api/admin/delete-application'&&req.method==='POST'){
+ if(!admin&&!developer)return fail('Видаляти анкети можуть лише голова та адміністратор.',403);
+ const id=clean(b.id,40);
+ if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)||b.confirm!==true)return fail('Підтвердь видалення конкретної анкети.',400);
+ const result=test?await db.prepare('DELETE FROM applications WHERE id=? AND test=1').bind(id).run():await db.prepare('DELETE FROM applications WHERE id=? AND test=0 AND NOT EXISTS (SELECT 1 FROM deputy_access WHERE application_id=?)').bind(id,id).run();
+ if(result.meta.changes!==1){
+  if(!test&&await db.prepare('SELECT 1 FROM deputy_access WHERE application_id=?').bind(id).first())return fail('Спочатку відклич адміністративні повноваження заступника, змінивши його призначення.',409);
+  return fail('Анкету не знайдено або її вже видалено.',404);
+ }
+ return reply({ok:true});
+}
 if(p==='/api/admin/clear-tests'&&req.method==='POST'){if(!test)return fail('Видалення доступне лише в тестовому середовищі розробника.',403);await db.batch([db.prepare('DELETE FROM applications WHERE test=1'),db.prepare('DELETE FROM feedback WHERE test=1')]);return reply({ok:true})}
 return fail('Не знайдено.',404);
 }catch{return fail('Серверна помилка. Перевір налаштування бази та повтори.',503)}
