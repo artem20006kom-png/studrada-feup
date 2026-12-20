@@ -1,3 +1,4 @@
+import { experienceCases, localProblems } from './training-content.js';
 
 const enc=new TextEncoder(), dec=new TextDecoder();
 const hex=b=>Array.from(new Uint8Array(b),x=>x.toString(16).padStart(2,'0')).join('');
@@ -33,10 +34,23 @@ const schema=[
 'CREATE TABLE IF NOT EXISTS applications (id TEXT PRIMARY KEY, token_hash TEXT UNIQUE NOT NULL, payload TEXT NOT NULL, created TEXT NOT NULL, test INTEGER NOT NULL DEFAULT 0, assignment TEXT NOT NULL DEFAULT "", note TEXT NOT NULL DEFAULT "")',
 'CREATE TABLE IF NOT EXISTS feedback (id TEXT PRIMARY KEY, payload TEXT NOT NULL, created TEXT NOT NULL, test INTEGER NOT NULL DEFAULT 0, reviewed INTEGER NOT NULL DEFAULT 0)',
  'CREATE TABLE IF NOT EXISTS deputy_access (id INTEGER PRIMARY KEY CHECK(id=1), application_id TEXT NOT NULL UNIQUE)',
- 'CREATE TABLE IF NOT EXISTS training_access (scope TEXT PRIMARY KEY, is_open INTEGER NOT NULL DEFAULT 0 CHECK(is_open IN (0,1)))'
+ 'CREATE TABLE IF NOT EXISTS training_access (scope TEXT PRIMARY KEY, is_open INTEGER NOT NULL DEFAULT 0 CHECK(is_open IN (0,1)))',
+ 'CREATE TABLE IF NOT EXISTS training_stage (scope TEXT PRIMARY KEY, stage2_open INTEGER NOT NULL DEFAULT 0 CHECK(stage2_open IN (0,1)))',
+ 'CREATE TABLE IF NOT EXISTS training_reveal (scope TEXT NOT NULL, case_id TEXT NOT NULL, is_open INTEGER NOT NULL DEFAULT 0 CHECK(is_open IN (0,1)), PRIMARY KEY(scope,case_id))',
+ 'CREATE TABLE IF NOT EXISTS training_proposals (scope TEXT NOT NULL, problem_id TEXT NOT NULL, author_id TEXT NOT NULL, author_name TEXT NOT NULL, direction TEXT NOT NULL, text TEXT NOT NULL, updated TEXT NOT NULL, PRIMARY KEY(scope,problem_id,author_id))',
+ 'CREATE TABLE IF NOT EXISTS training_summaries (scope TEXT NOT NULL, problem_id TEXT NOT NULL, text TEXT NOT NULL, PRIMARY KEY(scope,problem_id))',
+ 'CREATE TABLE IF NOT EXISTS training_publication (scope TEXT PRIMARY KEY, payload TEXT NOT NULL, published_at TEXT NOT NULL)'
 ];
 async function init(db){await db.batch(schema.map(s=>db.prepare(s)))}
 const readTrainingAccess=async(db,scope)=>Boolean((await db.prepare('SELECT is_open FROM training_access WHERE scope=?').bind(scope).first())?.is_open);
+const readTrainingStage=async(db,scope)=>Boolean((await db.prepare('SELECT stage2_open FROM training_stage WHERE scope=?').bind(scope).first())?.stage2_open);
+function trainingPrincipal({admin,developer,activeStudent}){
+ if(admin)return {id:'staff:head',name:'Голова СР ФЕУП',direction:'head'};
+ if(developer)return {id:'staff:developer',name:'Адміністратор платформи',direction:'administrator'};
+ if(!activeStudent)return null;
+ const p=JSON.parse(activeStudent.payload);
+ return {id:'student:'+activeStudent.id,name:[p.surname,p.name,p.patronymic].filter(Boolean).join(' '),direction:activeStudent.assignment||'unassigned'};
+}
 const setting=async(db,dev=false)=>await db.prepare('SELECT phase FROM '+(dev?'developer_settings':'settings')+' WHERE id=1').first();
 function effective(s){return 'closed'}
 async function body(req){if(!req.headers.get('content-type')?.startsWith('application/json'))throw Error('invalid');const rd=req.body?.getReader();if(!rd)throw Error('invalid');let n=0,parts=[];while(true){const {done,value}=await rd.read();if(done)break;n+=value.byteLength;if(n>96000){await rd.cancel();throw Error('size')}parts.push(value)}const buf=new Uint8Array(n);let pos=0;for(const p of parts){buf.set(p,pos);pos+=p.length}const v=JSON.parse(dec.decode(buf));if(!v||typeof v!=='object'||Array.isArray(v))throw Error('invalid');return v}
@@ -106,16 +120,67 @@ if(p==='/api/responsibilities'&&req.method==='GET'){
 if(p==='/api/profile'&&req.method==='GET'){const r=await student(req,db);return r&&(!liveStaff||deputy)&&Boolean(r.test)===test?reply({profile:publicApp(r)}):fail('Приватний профіль доступний у сесії після надсилання анкети.',401)}
 if(p==='/api/feedback'&&req.method==='POST'){const data={kind:clean(b.kind,30),clarity:clean(b.clarity,40),liked:clean(b.liked),concerns:clean(b.concerns),ideas:clean(b.ideas),contact:b.anonymous===false?clean(b.contact,200):''};if(!['meeting','voice'].includes(data.kind)||!data.liked&&!data.concerns&&!data.ideas&&!data.clarity||b.privacy!==true)return fail('Заповни відгук і підтверди умови.');await db.prepare('INSERT INTO feedback(id,payload,created,test) VALUES(?,?,?,?)').bind(crypto.randomUUID(),JSON.stringify(data),new Date().toISOString(),test?1:0).run();return reply({ok:true},201)}
 if(p==='/api/admin/data'&&req.method==='GET'){const [a,f,depId]=await Promise.all([db.prepare('SELECT id,payload,created,test,assignment,note FROM applications WHERE test=? ORDER BY created DESC LIMIT 1000').bind(test?1:0).all(),db.prepare('SELECT id,payload,created,test,reviewed FROM feedback WHERE test=? ORDER BY created DESC LIMIT 1000').bind(test?1:0).all(),test?null:appointedDeputy(db)]);return reply({applications:a.results.map(r=>({...publicApp(r),note:r.note,deputyAccess:r.id===depId})),feedback:f.results.map(r=>({...JSON.parse(r.payload),id:r.id,created:r.created,test:!!r.test,reviewed:!!r.reviewed})),phase,scope})}
+// The head and administrator moderate; the deputy contributes as a participant.
 if(p==='/api/training'&&req.method==='GET'){
- const open=await readTrainingAccess(db,scope);
- if(!open&&!admin&&!developer)return fail('Доступ до тренінгу поки закрито.',403);
- return reply({open,available:true});
+ const moderator=admin||developer,open=await readTrainingAccess(db,scope);
+ if(!open&&!moderator)return fail('Доступ до тренінгу поки закрито.',403);
+ const principal=trainingPrincipal({admin,developer,activeStudent});
+ const stage2Open=await readTrainingStage(db,scope);
+ const revealed=new Set((await db.prepare('SELECT case_id FROM training_reveal WHERE scope=? AND is_open=1').bind(scope).all()).results.map(x=>x.case_id));
+ const cases=experienceCases.map(c=>revealed.has(c.id)?{...c,revealed:true}:{id:c.id,university:c.university,year:c.year,title:c.title,situation:c.situation,question:c.question,revealed:false});
+ const own=principal?(await db.prepare('SELECT problem_id,text FROM training_proposals WHERE scope=? AND author_id=?').bind(scope,principal.id).all()).results:[];
+ const publication=principal?(await db.prepare('SELECT payload,published_at FROM training_publication WHERE scope=?').bind(scope).first()):null;
+ const response={open,moderator,stage2Open,cases,problems:moderator||stage2Open||publication?localProblems:[],direction:principal?.direction||null,canContribute:!!principal&&(moderator||stage2Open),own:Object.fromEntries(own.map(x=>[x.problem_id,x.text])),published:!!publication,results:publication?JSON.parse(publication.payload):null};
+ if(moderator){
+  const [proposals,summaries]=await Promise.all([db.prepare('SELECT problem_id,author_name,direction,text,updated FROM training_proposals WHERE scope=? ORDER BY direction,updated').bind(scope).all(),db.prepare('SELECT problem_id,text FROM training_summaries WHERE scope=?').bind(scope).all()]);
+  response.proposals=proposals.results;response.summaries=Object.fromEntries(summaries.results.map(x=>[x.problem_id,x.text]));
+ }
+ return reply(response);
+}
+if(p==='/api/training/proposal'&&req.method==='POST'){
+ const moderator=admin||developer,principal=trainingPrincipal({admin,developer,activeStudent});
+ if(!principal)return fail('Увійди до свого профілю, щоб зберегти пропозицію.',401);
+ if(!moderator&&(!await readTrainingAccess(db,scope)||!await readTrainingStage(db,scope)))return fail('Другий етап поки закрито.',403);
+ const id=clean(b.problem,50),text=clean(b.text,3500);
+ if(!localProblems.some(x=>x.id===id)||!text||typeof b.text!=='string'||b.text.trim().length>3500)return fail('Введи пропозицію (до 3500 символів).');
+ await db.prepare('INSERT INTO training_proposals(scope,problem_id,author_id,author_name,direction,text,updated) VALUES(?,?,?,?,?,?,?) ON CONFLICT(scope,problem_id,author_id) DO UPDATE SET author_name=excluded.author_name,direction=excluded.direction,text=excluded.text,updated=excluded.updated').bind(scope,id,principal.id,principal.name,principal.direction,text,new Date().toISOString()).run();
+ return reply({ok:true,text});
 }
 if(p==='/api/admin/training-access'&&req.method==='POST'){
  if(!admin&&!developer)return fail('Керувати доступом до тренінгу можуть лише голова та адміністратор.',403);
  if(typeof b.open!=='boolean')return fail('Некоректне налаштування доступу.');
  await db.prepare('INSERT INTO training_access(scope,is_open) VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET is_open=excluded.is_open').bind(scope,b.open?1:0).run();
  return reply({ok:true,open:b.open});
+}
+if(p==='/api/admin/training-stage'&&req.method==='POST'){
+ if(!admin&&!developer)return fail('Керувати етапами можуть лише голова та адміністратор.',403);
+ if(typeof b.open!=='boolean')return fail('Некоректне налаштування доступу.');
+ await db.prepare('INSERT INTO training_stage(scope,stage2_open) VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET stage2_open=excluded.stage2_open').bind(scope,b.open?1:0).run();
+ return reply({ok:true});
+}
+if(p==='/api/admin/training-reveal'&&req.method==='POST'){
+ if(!admin&&!developer)return fail('Відкривати рішення можуть лише голова та адміністратор.',403);
+ if(typeof b.open!=='boolean'||!experienceCases.some(x=>x.id===b.case))return fail('Некоректний кейс.');
+ await db.prepare('INSERT INTO training_reveal(scope,case_id,is_open) VALUES(?,?,?) ON CONFLICT(scope,case_id) DO UPDATE SET is_open=excluded.is_open').bind(scope,b.case,b.open?1:0).run();
+ return reply({ok:true});
+}
+if(p==='/api/admin/training-summary'&&req.method==='POST'){
+ if(!admin&&!developer)return fail('Узгоджувати рішення можуть лише голова та адміністратор.',403);
+ if(!localProblems.some(x=>x.id===b.problem)||typeof b.text!=='string'||b.text.trim().length>6000)return fail('Некоректне рішення (до 6000 символів).');
+ await db.prepare('INSERT INTO training_summaries(scope,problem_id,text) VALUES(?,?,?) ON CONFLICT(scope,problem_id) DO UPDATE SET text=excluded.text').bind(scope,b.problem,b.text.trim()).run();
+ return reply({ok:true,text:b.text.trim()});
+}
+if(p==='/api/admin/training-publish'&&req.method==='POST'){
+ if(!admin&&!developer)return fail('Публікувати результати можуть лише голова та адміністратор.',403);
+ if(typeof b.publish!=='boolean')return fail('Некоректний запит.');
+ if(!b.publish){await db.prepare('DELETE FROM training_publication WHERE scope=?').bind(scope).run();return reply({ok:true})}
+ const summaries=(await db.prepare('SELECT problem_id,text FROM training_summaries WHERE scope=? AND length(trim(text))>0').bind(scope).all()).results;
+ if(!summaries.length)return fail('Спочатку збережи хоча б одне узгоджене рішення.');
+ // Publish an explicitly reviewed snapshot, not raw participant submissions or names.
+ const proposals=(await db.prepare('SELECT problem_id,direction FROM training_proposals WHERE scope=? GROUP BY problem_id,direction ORDER BY direction').bind(scope).all()).results;
+ const snapshot=summaries.map(x=>({problem:x.problem_id,text:x.text,directions:proposals.filter(y=>y.problem_id===x.problem_id).map(y=>y.direction)}));
+ await db.prepare('INSERT INTO training_publication(scope,payload,published_at) VALUES(?,?,?) ON CONFLICT(scope) DO UPDATE SET payload=excluded.payload,published_at=excluded.published_at').bind(scope,JSON.stringify(snapshot),new Date().toISOString()).run();
+ return reply({ok:true});
 }
 if(p==='/api/admin/settings'&&req.method==='POST')return fail('Керування старим режимом анкетування припинено.',410);
 if(p==='/api/admin/assign'&&req.method==='POST'){
@@ -146,9 +211,10 @@ if(p==='/api/admin/delete-application'&&req.method==='POST'){
   if(!test&&await db.prepare('SELECT 1 FROM deputy_access WHERE application_id=?').bind(id).first())return fail('Спочатку відклич адміністративні повноваження заступника, змінивши його призначення.',409);
   return fail('Анкету не знайдено або її вже видалено.',404);
  }
+ await db.prepare('DELETE FROM training_proposals WHERE scope=? AND author_id=?').bind(scope,'student:'+id).run();
  return reply({ok:true});
 }
-if(p==='/api/admin/clear-tests'&&req.method==='POST'){if(!test)return fail('Видалення доступне лише в тестовому середовищі розробника.',403);await db.batch([db.prepare('DELETE FROM applications WHERE test=1'),db.prepare('DELETE FROM feedback WHERE test=1')]);return reply({ok:true})}
+if(p==='/api/admin/clear-tests'&&req.method==='POST'){if(!test)return fail('Видалення доступне лише в тестовому середовищі розробника.',403);await db.batch([db.prepare('DELETE FROM applications WHERE test=1'),db.prepare('DELETE FROM feedback WHERE test=1'),...['training_proposals','training_summaries','training_publication','training_reveal','training_stage','training_access'].map(t=>db.prepare("DELETE FROM "+t+" WHERE scope='test'"))]);return reply({ok:true})}
 return fail('Не знайдено.',404);
 }catch{return fail('Серверна помилка. Перевір налаштування бази та повтори.',503)}
 }};
